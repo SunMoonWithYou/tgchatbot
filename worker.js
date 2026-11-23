@@ -17,6 +17,9 @@
 //   3. 用户发消息 → Worker 转发到超级群组的对应用户话题
 //   4. 管理员在话题里回复 → Worker 转回用户私聊
 //   5. 每次用户消息 → 汇总话题里更新一张通知卡片（8 秒节流）
+//   6. 双方均可编辑消息：
+//      - 优先原地编辑对方对应消息，并在末尾标注「✏️ 已编辑」
+//      - 编辑失败时降级为通知（尽量回复原消息，方便定位）
 //
 // 【管理员指令】（在话题中发送）
 //   /ban    封禁当前话题对应的用户
@@ -60,9 +63,11 @@ const MSG = {
   cfNeed:
     "🛡 <b>人机验证</b>\n\n" +
     "为了防止机器人滥用，请先完成 Cloudflare 人机验证。\n\n" +
-    "点击下方按钮，在弹窗中完成验证即可。",
+    "点击下方按钮，在弹窗中完成验证即可。\n\n" +
+    "ℹ️ 偶尔需要验证两次是正常现象（先转圈再勾选复选框），请按提示完成。",
   cfSuccessBot: "✅ <b>人机验证通过！</b>\n\n您现在可以开始发送消息了。",
-  sendFailed: "⚠️ <b>消息发送失败</b>，请稍后重试。"
+  sendFailed: "⚠️ <b>消息发送失败</b>，请稍后重试。",
+  edited: "✏️ <b>对方修改了消息</b>\n\n内容: {content}"
 };
 
 // ============================================================
@@ -77,7 +82,9 @@ const KEY = {
   /** 📬 新消息汇总话题的 thread_id（全局唯一一份） */
   todoId: "sys:todo_id",
   /** 汇总话题创建中的占位标记，防并发重复创建 */
-  todoCreating: "sys:todo_creating"
+  todoCreating: "sys:todo_creating",
+  /** 消息映射：mm:{userId}:{side}:{fromMsgId} → toMsgId （side: u=用户消息, t=话题消息） */
+  msgMap: (uid, side, fromId) => `mm:${uid}:${side}:${fromId}`
 };
 
 // ============================================================
@@ -101,6 +108,9 @@ const TIP_MERGE_WINDOW = 5;
 
 /** 「已发送」提示延迟删除：最后一条后 3 秒自动消失 */
 const TIP_DELETE_DELAY = 3;
+
+/** 消息映射过期时间：48 小时（Telegram 编辑窗口通常足够） */
+const MSG_MAP_TTL = 48 * 3600;
 
 // ============================================================
 // 4. 通用工具函数
@@ -291,6 +301,68 @@ function cleanupTipCache() {
 }
 
 /**
+ * 保存消息映射（用户消息 ↔ 话题消息）
+ * 带过期时间，避免 KV 无限增长
+ */
+async function saveMsgMap(env, uid, side, fromId, toId) {
+  if (!fromId || !toId) return;
+  try {
+    await env.TOPIC_MAP.put(
+      KEY.msgMap(uid, side, fromId),
+      String(toId),
+      { expirationTtl: MSG_MAP_TTL }
+    );
+  } catch (e) {
+    console.error("[saveMsgMap failed]", e);
+  }
+}
+
+/**
+ * 尝试编辑对方对应的消息（原地编辑）
+ * 成功返回 {ok:true}，失败返回 {ok:false, toId}
+ * 编辑时会在内容末尾加上「✏️ 已编辑」标注，方便区分
+ */
+async function tryEditCorresponding(env, uid, fromSide, fromMsgId, newMsg) {
+  try {
+    const toId = await env.TOPIC_MAP.get(KEY.msgMap(uid, fromSide, fromMsgId));
+    if (!toId) return { ok: false };
+
+    const targetChat = fromSide === "u" ? env.SUPERGROUP_ID : uid;
+    const base = {
+      chat_id: targetChat,
+      message_id: Number(toId)
+    };
+
+    const mark = "\n\n✏️ 已编辑";
+
+    // 根据消息类型选择编辑方法（不强制 HTML，避免用户文本里的特殊字符导致失败）
+    if (newMsg.text) {
+      const body = {
+        ...base,
+        text: newMsg.text + mark,
+        link_preview_options: { is_disabled: true }
+      };
+      if (newMsg.entities) body.entities = newMsg.entities;
+      const res = await tgCall(env, "editMessageText", body);
+      return { ok: !!res.ok, toId };
+    }
+    if (newMsg.caption !== undefined && (newMsg.photo || newMsg.video || newMsg.animation || newMsg.document || newMsg.audio || newMsg.voice)) {
+      const body = {
+        ...base,
+        caption: (newMsg.caption || "") + mark
+      };
+      if (newMsg.caption_entities) body.caption_entities = newMsg.caption_entities;
+      const res = await tgCall(env, "editMessageCaption", body);
+      return { ok: !!res.ok, toId };
+    }
+    return { ok: false, toId };
+  } catch (e) {
+    console.error("[tryEditCorresponding]", e);
+    return { ok: false };
+  }
+}
+
+/**
  * 判断 Telegram API 返回是否表示「话题已不存在」
  * 常见于话题被手动删除、或历史消息被归档导致 thread 失效
  */
@@ -401,22 +473,31 @@ export default {
       return new Response("OK");
     }
 
-    const msg = update.message;
+    const msg = update.message || update.edited_message;
+    const isEdit = !!update.edited_message;
     if (!msg) return new Response("OK");
 
     // 用户私聊
     if (msg.chat?.type === "private") {
-      ctx.waitUntil(handlePrivate(msg, env, ctx, origin));
+      if (isEdit) {
+        ctx.waitUntil(handlePrivateEdit(msg, env, ctx));
+      } else {
+        ctx.waitUntil(handlePrivate(msg, env, ctx, origin));
+      }
       return new Response("OK");
     }
 
-    // 超级群组话题消息（管理员回复）
+    // 超级群组话题消息（管理员回复或编辑）
     if (
       msg.chat?.id != null &&
       String(msg.chat.id) === String(env.SUPERGROUP_ID) &&
       msg.message_thread_id
     ) {
-      ctx.waitUntil(handleAdminReply(msg, env, ctx));
+      if (isEdit) {
+        ctx.waitUntil(handleAdminEdit(msg, env, ctx));
+      } else {
+        ctx.waitUntil(handleAdminReply(msg, env, ctx));
+      }
       return new Response("OK");
     }
 
@@ -554,6 +635,11 @@ async function handlePrivate(msg, env, ctx, origin) {
     ctx.waitUntil(
       triggerNotification(user, threadId, env, getPreview(msg), sent.result?.message_id)
     );
+
+    // 保存消息映射（用户消息 ID → 话题消息 ID），用于后续编辑
+    if (sent.result?.message_id && msg.message_id) {
+      ctx.waitUntil(saveMsgMap(env, userId, "u", msg.message_id, sent.result.message_id));
+    }
 
     // 更新「已发送」提示（内存缓存，5 秒内多条合并）
     await updateSendTip(env, ctx, userId);
@@ -722,8 +808,18 @@ async function handleCfVerifyPage(request, env) {
       text-align: center;
     }
     h1 { font-size: 20px; margin-bottom: 8px; }
-    p { font-size: 14px; opacity: 0.7; margin-bottom: 24px; line-height: 1.5; }
-    .widget { display: flex; justify-content: center; margin: 20px 0; min-height: 65px; }
+    p { font-size: 14px; opacity: 0.7; margin-bottom: 16px; line-height: 1.5; }
+    .tip {
+      font-size: 13px;
+      color: var(--tg-theme-hint-color, #666);
+      background: var(--tg-theme-bg-color, #f0f0f0);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin: 12px 0 20px;
+      line-height: 1.5;
+      text-align: left;
+    }
+    .widget { display: flex; justify-content: center; margin: 16px 0; min-height: 65px; }
     .status { margin-top: 16px; font-size: 14px; min-height: 24px; }
     .success { color: #16a34a; font-weight: 600; }
     .error { color: #dc2626; }
@@ -733,6 +829,14 @@ async function handleCfVerifyPage(request, env) {
   <div class="card">
     <h1>🛡 人机验证</h1>
     <p>请完成下方验证，通过后即可返回继续咨询</p>
+
+    <div class="tip">
+      ℹ️ 偶尔需要验证两次是正常现象：<br>
+      • 先出现加载/转圈，再弹出复选框时，请再点一次<br>
+      • 点完后如果还提示失败，可关闭弹窗后重新点击按钮重试<br>
+      • 使用代理/VPN 或浏览器插件时更容易出现
+    </div>
+
     <div class="widget">
       <div class="cf-turnstile"
            data-sitekey="${escapeHtml(siteKey)}"
@@ -769,7 +873,6 @@ async function handleCfVerifyPage(request, env) {
         if (data.ok) {
           status.textContent = "✅ 验证成功！即将关闭…";
           status.className = "status success";
-          // 短暂展示成功提示后自动关闭 Mini App
           setTimeout(() => {
             if (window.Telegram && Telegram.WebApp) {
               Telegram.WebApp.close();
@@ -785,7 +888,6 @@ async function handleCfVerifyPage(request, env) {
       }
     }
 
-    // Turnstile 组件加载失败
     function onError() {
       document.getElementById("status").textContent = "验证组件加载失败，请关闭后重试";
       document.getElementById("status").className = "status error";
@@ -1238,6 +1340,96 @@ async function triggerNotification(from, userThreadId, env, preview, lastId) {
 }
 
 // ============================================================
+// 14.5 处理消息编辑（双方）
+//     当用户或管理员编辑消息时，向对方发送「对方修改了消息」通知
+// ============================================================
+
+/** 提取编辑后的内容预览（优先文本/标题，截断到 200 字符） */
+function getEditContent(msg) {
+  if (!msg) return "[未知内容]";
+  let content = msg.text || msg.caption || "";
+  if (content) {
+    content = content.substring(0, 200);
+    if ((msg.text || msg.caption || "").length > 200) content += "…";
+    return content;
+  }
+  // 无文本时用类型提示
+  return getPreview(msg);
+}
+
+/** 用户在私聊中编辑消息 → 优先原地编辑话题消息，失败再发回复式通知 */
+async function handlePrivateEdit(msg, env, ctx) {
+  try {
+    const user = msg.from;
+    if (!user) return;
+
+    const userId = user.id;
+    const state = await getState(env, userId);
+
+    // 被封禁或无话题则忽略
+    if (state.ban || !state.thread_id) return;
+
+    // 优先尝试原地编辑
+    const result = await tryEditCorresponding(env, userId, "u", msg.message_id, msg);
+    if (result.ok) return;
+
+    // 编辑失败 → 发通知，并尽量回复原消息，方便定位是哪一条
+    const content = getEditContent(msg);
+    const text = MSG.edited.replace("{content}", escapeHtml(content));
+    const extra = {};
+    if (result.toId) {
+      extra.reply_to_message_id = Number(result.toId);
+    }
+    await sendTopicText(env, state.thread_id, text, extra);
+  } catch (e) {
+    console.error("[handlePrivateEdit error]", e);
+  }
+}
+
+/** 管理员在话题中编辑消息 → 优先原地编辑用户私聊消息，失败再发回复式通知 */
+async function handleAdminEdit(msg, env, ctx) {
+  try {
+    const tid = String(msg.message_thread_id);
+
+    // 忽略汇总话题
+    const todoId = await env.TOPIC_MAP.get(KEY.todoId);
+    if (todoId && String(tid) === String(todoId)) return;
+
+    // 查话题绑定的用户
+    const uid = await env.TOPIC_MAP.get(KEY.thread(tid));
+    if (!uid) return;
+
+    // 权限校验
+    const isAdmin = !env.ADMIN_ID || String(msg.from?.id) === String(env.ADMIN_ID);
+    if (!isAdmin) return;
+
+    // 忽略管理员指令的编辑
+    const cmd = msg.text?.trim() || "";
+    if (/^\//.test(cmd)) return;
+
+    // 优先尝试原地编辑
+    const result = await tryEditCorresponding(env, uid, "t", msg.message_id, msg);
+    if (result.ok) return;
+
+    // 编辑失败 → 发通知，并尽量回复原消息
+    const content = getEditContent(msg);
+    const text = MSG.edited.replace("{content}", escapeHtml(content));
+    const body = {
+      chat_id: uid,
+      text,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true }
+    };
+    if (result.toId) {
+      body.reply_to_message_id = Number(result.toId);
+    }
+    await tgCall(env, "sendMessage", body);
+  } catch (e) {
+    console.error("[handleAdminEdit error]", e);
+  }
+}
+
+// ============================================================
 // 15. 处理管理员在话题中的回复
 //     职责：
 //       - 解析管理员指令（/ban 等）
@@ -1400,7 +1592,12 @@ async function handleAdminReply(msg, env, ctx) {
   });
 
   // 转发管理员的回复给用户（thread 参数为 null，因为是私聊）
-  await sendBot(msg, uid, null, env);
+  const sentToUser = await sendBot(msg, uid, null, env);
+
+  // 保存消息映射（话题消息 ID → 用户私聊消息 ID）
+  if (sentToUser?.ok && sentToUser.result?.message_id && msg.message_id) {
+    ctx.waitUntil(saveMsgMap(env, uid, "t", msg.message_id, sentToUser.result.message_id));
+  }
 }
 
 // ============================================================
@@ -1615,7 +1812,7 @@ async function handleRegisterWebhook(request, env) {
   // 设置 Webhook 地址，丢弃积压的旧 update
   const webhook = await tgCall(env, "setWebhook", {
     url: domain,
-    allowed_updates: ["message", "callback_query"],
+    allowed_updates: ["message", "edited_message", "callback_query"],
     drop_pending_updates: true
   });
 
