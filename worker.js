@@ -40,6 +40,7 @@
 //     TURNSTILE_SITE_KEY     Turnstile 公开 Site Key
 //     TURNSTILE_SECRET_KEY   Turnstile 私密 Secret Key
 //     VERIFY_SECRET          验证链接 HMAC 签名密钥（自拟长随机串）
+//     WEBHOOK_SECRET         Webhook 回调校验密钥（自拟长随机串，须与 setWebhook 一致）
 //   可选：
 //     ADMIN_ID               管理员 Telegram 用户 ID（不设则所有人可管理）
 //     REGISTER_SECRET        /registerWebhook 接口密钥
@@ -100,6 +101,9 @@ const NOTIFY_THROTTLE = 8;
 /** 话题创建占位有效期：防止创建失败后永久卡死 */
 const TOPIC_CREATING_TTL = 15;
 
+/** 等待他人创建话题的上限：与占位 TTL 对齐，避免占位仍有效时提前放弃、重复创建 */
+const TOPIC_WAIT_MS = TOPIC_CREATING_TTL * 1000;
+
 /** 验证链接有效期：10 分钟，防止链接被转发后长期可用 */
 const VERIFY_LINK_TTL = 600;
 
@@ -111,6 +115,12 @@ const TIP_DELETE_DELAY = 3;
 
 /** 消息映射过期时间：48 小时（Telegram 编辑窗口通常足够） */
 const MSG_MAP_TTL = 48 * 3600;
+
+/** 验证按钮节流：未验证用户非 /start 触发时，30 秒内最多下发一次按钮，防刷屏 */
+const CHALLENGE_THROTTLE = 30;
+
+/** 媒体组聚合窗口：同一 media_group_id 的消息在此时长内收集后一次性群发（毫秒） */
+const ALBUM_WINDOW_MS = 600;
 
 // ============================================================
 // 4. 通用工具函数
@@ -132,6 +142,22 @@ const TIP_CACHE = new Map();
 
 /** 提示缓存条目的存活时间：超过则清理（防内存泄漏） */
 const TIP_CACHE_TTL_MS = 60 * 1000;
+
+/**
+ * 验证按钮节流缓存：userId → 上次下发验证按钮的时间戳（秒）
+ * 用内存而非 KV：节流是体验优化，isolate 重启后缓存丢失最多多下发一次按钮（可接受）
+ */
+const CHALLENGE_CACHE = new Map();
+
+/**
+ * 媒体组（album）聚合缓冲：
+ * - 键：`${userId}:${mediaGroupId}` → { msgs, threadId, timer }
+ * - Telegram 把一个相册拆成多条独立消息推送，需按 media_group_id 短暂聚合后
+ *   用 sendMediaGroup 一次性发出，保证同组顺序、不被拆散、不被其他消息插入。
+ * - 同样用内存：跨 isolate 时同组消息可能落到不同节点而无法聚合，
+ *   此时退化为逐条发送（顺序由 user-send 锁保证），不会丢失消息。
+ */
+const ALBUM_BUFFER = new Map();
 
 /** 睡眠指定毫秒（用于重试、节流等待） */
 function sleep(ms) {
@@ -373,8 +399,36 @@ function isTopicMissingError(res) {
     desc.includes("message thread not found") ||
     desc.includes("message thread is not found") ||
     desc.includes("thread not found") ||
+    desc.includes("topic is closed") ||
+    desc.includes("topic is deleted") ||
     (desc.includes("topic") && desc.includes("not found"))
   );
+}
+
+/**
+ * 真正删除一张通知卡片消息（卡片位于「📬 新消息」汇总话题）。
+ * 统一容错：卡片/所属话题已不存在时视为删除成功，避免残留孤儿卡片。
+ * @returns {boolean} 卡片是否已不在群里（true 表示已清理）
+ */
+async function deleteNotificationCard(env, state) {
+  const cardId = state?.card_id;
+  if (!cardId) return true;
+  const res = await tgCall(env, "deleteMessage", {
+    chat_id: env.SUPERGROUP_ID,
+    message_id: Number(cardId)
+  });
+  if (res?.ok) return true;
+  const desc = String(res?.description || "").toLowerCase();
+  if (
+    desc.includes("message not found") ||
+    desc.includes("message to delete not found") ||
+    desc.includes("message is not found") ||
+    desc.includes("can't be deleted")
+  ) {
+    return true; // 已不存在，等同于清理成功
+  }
+  console.warn("[deleteNotificationCard] failed", res);
+  return false;
 }
 
 // ============================================================
@@ -457,6 +511,17 @@ export default {
     // 其余请求只处理 Telegram Webhook 的 POST
     if (request.method !== "POST") {
       return new Response("OK");
+    }
+
+    // ---------- Webhook 来源校验（安全） ----------
+    // 与 setWebhook 时设置的 secret_token 对应。Telegram 会在每次回调带上
+    // X-Telegram-Bot-Api-Secret-Token 请求头；不匹配则拒绝，防止第三方伪造
+    // update 触发管理员指令（/ban、/delete 等）。配置缺失时拒绝所有回调以 fail-closed。
+    if (
+      !env.WEBHOOK_SECRET ||
+      request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET
+    ) {
+      return new Response("Unauthorized", { status: 401 });
     }
 
     // 解析 Telegram update
@@ -548,8 +613,8 @@ async function handlePrivate(msg, env, ctx, origin) {
         parse_mode: "HTML"
       });
     }
-    // 未验证 → 发送 Mini App 验证按钮
-    return sendCfChallenge(userId, env, origin);
+    // 未验证 → 发送 Mini App 验证按钮（/start 主动触发不受节流限制）
+    return sendCfChallenge(userId, env, origin, msg.text === "/start");
   }
 
   // ---------- 已验证：确保话题存在 ----------
@@ -560,6 +625,15 @@ async function handlePrivate(msg, env, ctx, origin) {
   state = topic.state;
   let threadId = topic.threadId;
   const sessionId = state.sessionId;
+
+  // ---------- 媒体组（相册）分流 ----------
+  // 相册被 Telegram 拆成多条独立消息推送，交给聚合器在短窗口内收集后
+  // 一次性 sendMediaGroup，保证同组顺序、不被拆散、不被其他消息插入。
+  // 返回 Promise 由外层 waitUntil 等待，window 内 isolate 保持存活。
+  // 已知边界：窗口期内夹杂的普通消息可能先于该相册送达（同组内部顺序不受影响）。
+  if (msg.media_group_id) {
+    return handleAlbumMessage(msg, userId, env, ctx, threadId, sessionId);
+  }
 
   // ---------- 同一用户消息串行化 ----------
   // 用 user-send 锁保证多条消息按顺序处理，避免媒体组顺序错乱
@@ -581,6 +655,9 @@ async function handlePrivate(msg, env, ctx, origin) {
         if (String(cur.thread_id) === String(threadId)) {
           // 删除反向映射
           await env.TOPIC_MAP.delete(KEY.thread(threadId));
+
+          // 话题都没了 → 对应的通知卡片也要真正删掉，避免孤儿卡片残留
+          await deleteNotificationCard(env, cur);
 
           // 只清理话题相关字段，保留验证与封禁状态
           delete cur.thread_id;
@@ -642,6 +719,160 @@ async function handlePrivate(msg, env, ctx, origin) {
     }
 
     // 更新「已发送」提示（内存缓存，5 秒内多条合并）
+    await updateSendTip(env, ctx, userId);
+  });
+}
+
+// ============================================================
+// 7.05 媒体组（相册）聚合发送
+//      Telegram 把一个 album 拆成多条独立 message 推送（每条带相同
+//      media_group_id）。这里在短窗口内收集同组消息，用 sendMediaGroup
+//      一次性发到话题，保证：同组顺序稳定、不被拆散、不被其他消息插入。
+//      映射按「组内第 i 条 → 返回结果第 i 条」逐条建立，编辑功能照常可用。
+// ============================================================
+
+/**
+ * 媒体组聚合入口：把消息存入缓冲，复位防抖定时器。
+ *
+ * 返回一个直到 flush 完成才 resolve 的 Promise —— 外层 fetch 用它做
+ * ctx.waitUntil 保活，确保定时器触发时 isolate 仍存活、异步发送不被中断。
+ * 注意：不能在 setTimeout 回调里再调 ctx.waitUntil（响应已返回，不可靠）。
+ */
+function handleAlbumMessage(msg, userId, env, ctx, threadId, sessionId) {
+  const groupId = String(msg.media_group_id);
+  const key = `${userId}:${groupId}`;
+
+  let entry = ALBUM_BUFFER.get(key);
+  if (!entry) {
+    let resolveDone;
+    const done = new Promise(resolve => { resolveDone = resolve; });
+    entry = { msgs: [], threadId, sessionId, done, resolveDone };
+    ALBUM_BUFFER.set(key, entry);
+  }
+  // 同组消息沿用首个的 threadId/sessionId（话题在创建后不会变）
+  entry.msgs.push(msg);
+
+  // 防抖：每收到一条同组消息就重置定时器，窗口内无新消息才真正发送
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(async () => {
+    ALBUM_BUFFER.delete(key);
+    try {
+      await flushAlbum(entry, userId, env, ctx);
+    } catch (e) {
+      console.error("[flushAlbum]", e);
+    } finally {
+      entry.resolveDone();
+    }
+  }, ALBUM_WINDOW_MS);
+
+  return entry.done;
+}
+
+/**
+ * 将一条 Telegram message 转成 sendMediaGroup 所需的 InputMedia 项。
+ * Telegram 的 album（同 media_group_id）只会包含同类媒体，常见为
+ * photo / video / document / animation。这里仅识别这些类型；voice/audio
+ * 等不强行塞进相册（file_id 类型不匹配会失败），整组降级交由 sendBot 逐条发送。
+ * 只有组内首条携带 caption，避免重复说明。不支持的类型返回 null。
+ */
+function toInputMediaItem(msg, withCaption) {
+  const capExtra = withCaption && msg.caption
+    ? { caption: msg.caption, ...(msg.caption_entities ? { caption_entities: msg.caption_entities } : {}) }
+    : {};
+  if (msg.photo?.length) {
+    return { type: "photo", media: msg.photo[msg.photo.length - 1].file_id, ...capExtra };
+  }
+  if (msg.video) return { type: "video", media: msg.video.file_id, ...capExtra };
+  if (msg.animation) return { type: "animation", media: msg.animation.file_id, ...capExtra };
+  if (msg.document) return { type: "document", media: msg.document.file_id, ...capExtra };
+  return null;
+}
+
+/** 发送聚合后的媒体组，并建立逐条消息映射 */
+async function flushAlbum(entry, userId, env, ctx) {
+  const { msgs, sessionId } = entry;
+  let threadId = entry.threadId;
+  if (!msgs.length) return;
+
+  await withLocalLock(`user-send:${userId}`, async () => {
+    // 与单条消息路径一致：发送前复核状态，防止 /close /delete 期间迟到消息
+    const latest = await getState(env, userId);
+    if (!latest.thread_id || String(latest.thread_id) !== String(threadId)) return;
+    if (sessionId && latest.sessionId && sessionId !== latest.sessionId) return;
+    if (latest.ban) return;
+
+    // 构造 media 数组；仅首条带 caption
+    const media = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const item = toInputMediaItem(msgs[i], i === 0);
+      if (item) media.push(item);
+    }
+    // 极端情况：无可进相册的类型，或过滤后不足 2 项（sendMediaGroup 要求 2-10 项）
+    // → 退化为逐条发送（顺序由本锁保证），并逐条建立映射以支持编辑
+    if (media.length < 2) {
+      for (const m of msgs) {
+        const one = await sendBot(m, env.SUPERGROUP_ID, threadId, env);
+        if (one?.ok && one.result?.message_id && m.message_id) {
+          await saveMsgMap(env, userId, "u", m.message_id, one.result.message_id);
+        }
+      }
+      await triggerNotification(msgs[0].from, threadId, env, getPreview(msgs[0]), msgs[0].message_id);
+      await updateSendTip(env, ctx, userId);
+      return;
+    }
+
+    let sent = await tgCall(env, "sendMediaGroup", {
+      chat_id: env.SUPERGROUP_ID,
+      message_thread_id: Number(threadId),
+      media
+    });
+
+    // 话题被手动删除 → 复用单条路径的恢复策略：清理状态后重建话题重试
+    if (!sent?.ok && isTopicMissingError(sent)) {
+      await withLocalLock(userLockKey(userId), async () => {
+        const cur = await getState(env, userId);
+        if (String(cur.thread_id) === String(threadId)) {
+          await env.TOPIC_MAP.delete(KEY.thread(threadId));
+          // 话题都没了 → 对应的通知卡片也要真正删掉，避免孤儿卡片残留
+          await deleteNotificationCard(env, cur);
+          ["thread_id", "sessionId", "card_id", "lastNotify", "original_name",
+           "topicCreatingUntil", "topicCreatingToken"].forEach(k => delete cur[k]);
+          await saveState(env, userId, cur);
+        }
+      });
+      const newTopic = await ensureUserTopic(msgs[0], env, null);
+      if (!newTopic) {
+        await tgCall(env, "sendMessage", { chat_id: userId, text: MSG.sendFailed, parse_mode: "HTML" });
+        return;
+      }
+      sent = await tgCall(env, "sendMediaGroup", {
+        chat_id: env.SUPERGROUP_ID,
+        message_thread_id: Number(newTopic.threadId),
+        media
+      });
+      if (!sent?.ok) {
+        await tgCall(env, "sendMessage", { chat_id: userId, text: MSG.sendFailed, parse_mode: "HTML" });
+        return;
+      }
+      // 通知卡片改用新话题
+      threadId = newTopic.threadId;
+    }
+
+    if (!sent?.ok || !Array.isArray(sent.result)) {
+      await tgCall(env, "sendMessage", { chat_id: userId, text: MSG.sendFailed, parse_mode: "HTML" });
+      return;
+    }
+
+    // sendMediaGroup 返回结果顺序与 media 数组一致；把"可进相册的项"与原消息对齐
+    const usableMsgs = msgs.filter(m => toInputMediaItem(m, false));
+    for (let i = 0; i < Math.min(usableMsgs.length, sent.result.length); i++) {
+      const toId = sent.result[i]?.message_id;
+      const fromId = usableMsgs[i].message_id;
+      if (toId && fromId) await saveMsgMap(env, userId, "u", fromId, toId);
+    }
+
+    // 聚合消息只触发一次通知卡片与一条「已发送」提示，避免刷屏
+    await triggerNotification(msgs[0].from, threadId, env, getPreview(msgs[0]), sent.result[0]?.message_id);
     await updateSendTip(env, ctx, userId);
   });
 }
@@ -721,7 +952,15 @@ async function updateSendTip(env, ctx, userId) {
 // ============================================================
 // 8. 发送人机验证按钮（Telegram Mini App 形式）
 // ============================================================
-async function sendCfChallenge(userId, env, origin) {
+async function sendCfChallenge(userId, env, origin, force = false) {
+  // 节流：未验证用户连发消息时，30 秒内只下发一次验证按钮，避免刷屏。
+  // /start 是用户主动请求，始终放行；验证成功后 (force 场景) 由状态判断不再走此分支。
+  if (!force) {
+    const last = CHALLENGE_CACHE.get(userId) || 0;
+    if (nowSec() - last < CHALLENGE_THROTTLE) return { ok: true, skipped: true };
+  }
+  CHALLENGE_CACHE.set(userId, nowSec());
+
   const token = await createVerifyToken(userId, env);
   const verifyUrl = `${origin}/cf-verify?token=${encodeURIComponent(token)}`;
 
@@ -905,6 +1144,8 @@ async function handleCfVerifyPage(request, env) {
 // 10. 验证页面 POST（校验 Turnstile 并写入用户状态）
 // ============================================================
 async function handleCfVerifySubmit(request, env, ctx) {
+  // 提升到 try 外，便于异常时回滚一次性占位，避免用户被永久锁在"链接已被使用"
+  let usedKey = null;
   try {
     const body = await request.json();
     const { token, turnstileToken } = body || {};
@@ -921,7 +1162,7 @@ async function handleCfVerifySubmit(request, env, ctx) {
 
     // ---------- 一次性消费：防重放 ----------
     // 同 token 提交时串行检查 + 占位，避免并发重复消费
-    const usedKey = `vt:${token}`;
+    usedKey = `vt:${token}`;
     let replayed = false;
     await withLocalLock(`vt:${token}`, async () => {
       const already = await env.TOPIC_MAP.get(usedKey);
@@ -972,6 +1213,14 @@ async function handleCfVerifySubmit(request, env, ctx) {
     return json({ ok: true });
   } catch (e) {
     console.error(e);
+    // 回滚一次性占位：若写入验证状态或通知环节异常，允许用户用同一链接重试
+    if (usedKey) {
+      try {
+        await env.TOPIC_MAP.delete(usedKey);
+      } catch (cleanupErr) {
+        console.error("[rollback usedKey failed]", cleanupErr);
+      }
+    }
     return json({ ok: false, error: "服务器错误" });
   }
 }
@@ -1000,9 +1249,9 @@ async function ensureUserTopic(msg, env, initial) {
       return { threadId: String(state.thread_id), state };
     }
 
-    // 其他请求正在创建：短暂等待，最多 8 秒
+    // 其他请求正在创建：等待至占位过期（与 TTL 对齐），避免提前放弃导致重复创建
     if (state.topicCreatingUntil && state.topicCreatingUntil > nowSec()) {
-      const deadline = Date.now() + 8000;
+      const deadline = Date.now() + TOPIC_WAIT_MS;
       while (Date.now() < deadline) {
         await sleep(300);
         state = await getState(env, userId);
@@ -1132,10 +1381,10 @@ async function ensureTodoTopic(env) {
     let todoId = await env.TOPIC_MAP.get(KEY.todoId);
     if (todoId) return String(todoId);
 
-    // 其他请求正在创建：等待
+    // 其他请求正在创建：等待至占位过期（与 TTL 对齐），避免提前放弃导致重复创建
     let creating = await env.TOPIC_MAP.get(KEY.todoCreating, { type: "json" });
     if (creating && creating.until && creating.until > nowSec()) {
-      const deadline = Date.now() + 8000;
+      const deadline = Date.now() + TOPIC_WAIT_MS;
       while (Date.now() < deadline) {
         await sleep(300);
         todoId = await env.TOPIC_MAP.get(KEY.todoId);
@@ -1271,12 +1520,15 @@ async function triggerNotification(from, userThreadId, env, preview, lastId) {
         await saveState(env, userId, latest);
         return;
       }
-      // 编辑失败（卡片可能已被删/手动清）：清理 card_id
+      // 编辑失败（卡片可能已被删/手动清）：真正删一次卡片，再决定是否清 card_id
       const latest = await getState(env, userId);
       if (String(latest.thread_id) === String(userThreadId)) {
-        delete latest.card_id;
-        delete latest.lastNotify;
-        await saveState(env, userId, latest);
+        const cardGone = await deleteNotificationCard(env, latest);
+        if (cardGone) {
+          delete latest.card_id;
+          delete latest.lastNotify;
+          await saveState(env, userId, latest);
+        }
       }
     }
 
@@ -1288,11 +1540,8 @@ async function triggerNotification(from, userThreadId, env, preview, lastId) {
       doubleCheck.card_id &&
       String(doubleCheck.card_id) !== String(cardId)
     ) {
-      await tgCall(env, "deleteMessage", {
-        chat_id: env.SUPERGROUP_ID,
-        message_id: Number(doubleCheck.card_id)
-      });
-      if (doubleCheck.card_id) {
+      const cardGone = await deleteNotificationCard(env, doubleCheck);
+      if (cardGone && doubleCheck.card_id) {
         delete doubleCheck.card_id;
         delete doubleCheck.lastNotify;
         await saveState(env, userId, doubleCheck);
@@ -1470,13 +1719,8 @@ async function handleAdminReply(msg, env, ctx) {
       const state = await getState(env, uid);
       const name = state.original_name || uid;
 
-      // 删除通知卡片
-      if (state.card_id) {
-        await tgCall(env, "deleteMessage", {
-          chat_id: env.SUPERGROUP_ID,
-          message_id: Number(state.card_id)
-        });
-      }
+      // 删除通知卡片（话题结案，卡片一并清理）
+      await deleteNotificationCard(env, state);
 
       // 话题标题加「[已结案]」前缀
       await tgCall(env, "editForumTopic", {
@@ -1523,12 +1767,8 @@ async function handleAdminReply(msg, env, ctx) {
     await withLocalLock(userLockKey(uid), async () => {
       const state = await getState(env, uid);
 
-      if (state.card_id) {
-        await tgCall(env, "deleteMessage", {
-          chat_id: env.SUPERGROUP_ID,
-          message_id: Number(state.card_id)
-        });
-      }
+      // 删除话题前，先把对应的通知卡片一并删掉
+      await deleteNotificationCard(env, state);
 
       await sendTopicText(env, tid, MSG.deleted);
 
@@ -1574,13 +1814,13 @@ async function handleAdminReply(msg, env, ctx) {
     const state = await getState(env, uid);
 
     // 有通知卡片就删掉（已被回复，无需提示了）
+    // 只有确认卡片已不在（删成功或本就不存在）才清 card_id，避免卡片残留却丢记录
     if (state.card_id) {
-      await tgCall(env, "deleteMessage", {
-        chat_id: env.SUPERGROUP_ID,
-        message_id: Number(state.card_id)
-      });
-      delete state.card_id;
-      delete state.lastNotify;
+      const cardGone = await deleteNotificationCard(env, state);
+      if (cardGone) {
+        delete state.card_id;
+        delete state.lastNotify;
+      }
     }
 
     // 管理员回复相当于用户活跃 → 顺带续期验证状态
@@ -1735,11 +1975,11 @@ async function handleCallback(query, env) {
   const data = query.data || "";
   const userId = query.from.id;
 
-  // 统一 ack：避免按钮一直转圈
-  const ack = (text) =>
+  // 统一 ack：避免按钮一直转圈；alert=true 时用弹窗明确告知失败原因
+  const ack = (text, alert = false) =>
     tgCall(env, "answerCallbackQuery", {
       callback_query_id: query.id,
-      ...(text ? { text } : {})
+      ...(text ? { text, show_alert: alert } : {})
     });
 
   // 非已知回调：只 ack 不做别的
@@ -1752,29 +1992,56 @@ async function handleCallback(query, env) {
   const targetUid = data.substring(4);
   const isAdmin = !env.ADMIN_ID || String(userId) === String(env.ADMIN_ID);
   if (!isAdmin) {
-    await tgCall(env, "answerCallbackQuery", {
-      callback_query_id: query.id,
-      text: "无权限",
-      show_alert: true
-    });
+    await ack("无权限", true);
     return;
   }
 
-  // 删除卡片 + 清理 KV 里的 card_id
+  // 用 callback 自带消息的真实 chat_id（话题被删/迁移时比 env 里的值更可靠）
+  const chatId = query.message?.chat?.id ?? env.SUPERGROUP_ID;
+  const msgId = query.message?.message_id;
+
+  // clean：卡片是否已从群里移除（或本就不存在），只有它为真才清理 KV
+  let clean = false;
   await withLocalLock(userLockKey(targetUid), async () => {
-    if (query.message?.message_id) {
-      await tgCall(env, "deleteMessage", {
-        chat_id: env.SUPERGROUP_ID,
-        message_id: query.message.message_id
+    if (msgId) {
+      const del = await tgCall(env, "deleteMessage", {
+        chat_id: chatId,
+        message_id: Number(msgId)
       });
+      clean = !!del?.ok;
+      if (!clean) {
+        const d = String(del?.description || "").toLowerCase();
+        // 消息/话题已被删除或消息失效 → 等同于删除成功，无需再留 card_id
+        if (
+          d.includes("message not found") ||
+          d.includes("message to delete not found") ||
+          d.includes("message is not found") ||
+          d.includes("can't be deleted")
+        ) {
+          clean = true;
+        } else {
+          console.warn("[handleCallback] deleteMessage failed", del);
+        }
+      }
+    } else {
+      clean = true;
     }
-    const state = await getState(env, targetUid);
-    delete state.card_id;
-    delete state.lastNotify;
-    await saveState(env, targetUid, state);
+
+    // 关键修复：删除失败时保留 card_id，避免"卡片还在群里但 KV 已清空"
+    // 导致下次消息又新建一张、旧卡片永远残留。保留后下次通知会编辑复用这张卡片。
+    if (clean) {
+      const state = await getState(env, targetUid);
+      delete state.card_id;
+      delete state.lastNotify;
+      await saveState(env, targetUid, state);
+    }
   });
 
-  await ack("已忽略");
+  if (clean) {
+    await ack("已忽略");
+  } else {
+    await ack("⚠️ 删除失败：请确认机器人有「删除消息」权限，或手动删除该卡片", true);
+  }
 }
 
 // ============================================================
@@ -1793,7 +2060,8 @@ function getPreview(msg) {
   if (msg.voice) return "🎤 [语音消息]";
   if (msg.audio) return "🎵 [音频文件]";
   if (msg.document) {
-    return "📄 [文件: " + (msg.document.file_name || "未知") + "]";
+    const name = String(msg.document.file_name || "未知").substring(0, 30);
+    return "📄 [文件: " + name + "]";
   }
   if (msg.location) return "📍 [位置消息]";
   if (msg.venue) return "📍 [地点消息]";
@@ -1812,6 +2080,7 @@ async function handleRegisterWebhook(request, env) {
   // 设置 Webhook 地址，丢弃积压的旧 update
   const webhook = await tgCall(env, "setWebhook", {
     url: domain,
+    secret_token: env.WEBHOOK_SECRET,
     allowed_updates: ["message", "edited_message", "callback_query"],
     drop_pending_updates: true
   });
