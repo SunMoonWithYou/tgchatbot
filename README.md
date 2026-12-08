@@ -155,6 +155,8 @@
 | `TURNSTILE_SITE_KEY` | Cloudflare Turnstile Site Key |
 | `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key |
 | `VERIFY_SECRET` | 验证链接 HMAC 签名密钥 |
+| `WEBHOOK_SECRET` | 密钥 |
+
 
 ### 可选变量
 
