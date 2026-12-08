@@ -20,6 +20,8 @@
 //   6. 双方均可编辑消息：
 //      - 优先原地编辑对方对应消息，并在末尾标注「✏️ 已编辑」
 //      - 编辑失败时降级为通知（尽量回复原消息，方便定位）
+//   7. 可选：已绑定 Workers AI 时，用户文本消息先做广告判定，
+//      命中明显广告则拦截不转发（保守判定 + 失败放行，不影响主流程）
 //
 // 【管理员指令】（在话题中发送）
 //   /ban    封禁当前话题对应的用户
@@ -44,6 +46,9 @@
 //   可选：
 //     ADMIN_ID               管理员 Telegram 用户 ID（不设则所有人可管理）
 //     REGISTER_SECRET        /registerWebhook 接口密钥
+//     AI                     Workers AI 绑定（变量名必须为 AI）。
+//                            绑定后才启用「AI 广告过滤」；不绑定则自动跳过，
+//                            不影响任何现有功能。规则见 AD_* 常量。
 // ============================================================
 
 // ============================================================
@@ -68,6 +73,10 @@ const MSG = {
     "ℹ️ 偶尔需要验证两次是正常现象（先转圈再勾选复选框），请按提示完成。",
   cfSuccessBot: "✅ <b>人机验证通过！</b>\n\n您现在可以开始发送消息了。",
   sendFailed: "⚠️ <b>消息发送失败</b>，请稍后重试。",
+  adBlocked:
+    "⚠️ <b>消息未送达</b>\n\n" +
+    "该内容疑似广告或推广信息，已被自动拦截。\n\n" +
+    "如为误判，请换一种表述重新发送，或直接联系管理员说明。",
   edited: "✏️ <b>对方修改了消息</b>\n\n内容: {content}"
 };
 
@@ -122,6 +131,52 @@ const CHALLENGE_THROTTLE = 30;
 /** 媒体组聚合窗口：同一 media_group_id 的消息在此时长内收集后一次性群发（毫秒） */
 const ALBUM_WINDOW_MS = 600;
 
+// ------------------------------------------------------------
+// 3.1 AI 广告过滤（可选能力，需给 Worker 绑定 Workers AI，变量名 AI）
+//     未绑定 AI 时 isAdMessage 直接返回 false，功能自动关闭、零影响。
+// ------------------------------------------------------------
+
+/**
+ * 使用的文本生成模型（Cloudflare Workers AI）：Llama 3.1 8B 的 FP8 量化加速版。
+ * 二分类只输出 AD/OK，用加速版足够；输入消耗约为完整版的 1/6，且延迟更低。
+ * 计费参考：4119 neurons / 百万输入 token，34868 neurons / 百万输出 token。
+ */
+const AD_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8-fast";
+
+/** 单次判定超时（毫秒）：超时即 fail-open 放行，不拖慢用户消息 */
+const AD_TIMEOUT_MS = 3000;
+
+/** 送检文本最大长度：超长截断，节省 token、避免撑爆上下文 */
+const AD_MAX_TEXT = 800;
+
+/** 广告拦截提示节流：同一用户 10 秒内最多提示一次，防连发广告刷屏（秒） */
+const AD_NOTIFY_THROTTLE = 10;
+
+/**
+ * 判定 Prompt（保守）：只拦「明显」广告，边界模糊一律放行，宁可放过不误伤。
+ * 要求模型只输出 AD / OK 两个词，便于稳定解析、减少 token。
+ * 想调整力度：改这里的规则即可（例如把「含外链即拦截」加入拦截清单）。
+ */
+const AD_SYSTEM_PROMPT = [
+  "你是客服消息的广告审核助手。判断下面这条「用户发给客服的消息」是否为广告或垃圾推广。",
+  "只拦截以下明显类型：",
+  "1. 明显的商品/服务营销、促销、优惠券、招商加盟文案",
+  "2. 引流到外部平台：加微信、加QQ、加群、关注公众号、下载APP、私域引流",
+  "3. 刷单、兼职招聘、博彩、色情、贷款、虚拟币拉人头、诈骗",
+  "4. 无意义的大段重复刷屏、纯广告复制文本",
+  "以下内容必须放行（视为正常咨询）：",
+  "咨询产品/服务、询价、问功能、售后、投诉、反馈、正常提问聊天、",
+  "带链接但确属咨询性质的内容、以及任何不确定或边界模糊的内容。",
+  "判定标准：只有「一眼就能确定是广告」才判 AD；有任何疑问一律判 OK。",
+  "参考示例：",
+  "「加微信 abc123 领优惠券，限时5折」→ AD",
+  "「招兼职，日结300，加Q群」→ AD",
+  "「这个产品多少钱？」→ OK",
+  "「买的东西用不了，怎么退款」→ OK",
+  "「https://a.com 这是你们官网吗」→ OK",
+  "只输出 AD 或 OK 这两个字母，不要输出任何解释、标点或其它字符。"
+].join("\n");
+
 // ============================================================
 // 4. 通用工具函数
 // ============================================================
@@ -158,6 +213,9 @@ const CHALLENGE_CACHE = new Map();
  *   此时退化为逐条发送（顺序由 user-send 锁保证），不会丢失消息。
  */
 const ALBUM_BUFFER = new Map();
+
+/** 广告拦截提示节流缓存：userId → 上次提示时间（秒），isolate 内有效 */
+const AD_NOTIFY_CACHE = new Map();
 
 /** 睡眠指定毫秒（用于重试、节流等待） */
 function sleep(ms) {
@@ -431,6 +489,80 @@ async function deleteNotificationCard(env, state) {
   return false;
 }
 
+/**
+ * 把模型输出解析成判定结果（保守）。
+ * 只在「明确以 AD 开头」时才算广告——允许前面有几个符号或标点（如 **AD**、"AD："）。
+ * 其余一切（OK、中文解释、乱码、空）都视为放行，宁可放过不误伤。
+ */
+function parseAdVerdict(raw) {
+  const out = String(raw ?? "").trim();
+  return /^[^A-Za-z0-9]{0,4}AD\b/i.test(out);
+}
+
+/**
+ * 用 Workers AI 判定一段文本是否为广告/垃圾推广。
+ *
+ * 设计原则：
+ *  - 保守判定：只拦明显广告，边界模糊一律放行（减少误伤正常咨询）
+ *  - fail-open：未绑定 AI / 超时 / 报错 / 解析不出结果 → 一律放行，
+ *    保证 AI 故障或额度耗尽时机器人仍能正常收发消息
+ *  - 只要求模型输出 AD / OK 两个词，并用「严格前缀匹配」解析，
+ *    任何非明确 AD 的输出都视为放行
+ *
+ * @returns {Promise<boolean>} true = 明确判定为广告（应拦截）
+ */
+async function isAdMessage(text, env, userId) {
+  // 未绑定 Workers AI（env.AI 不存在）→ 功能自动关闭，直接放行
+  if (!env.AI || typeof env.AI.run !== "function") return false;
+
+  const sample = String(text).slice(0, AD_MAX_TEXT);
+  let timer;
+  try {
+    const aiPromise = env.AI.run(AD_MODEL, {
+      messages: [
+        { role: "system", content: AD_SYSTEM_PROMPT },
+        { role: "user", content: sample }
+      ],
+      max_tokens: 8,
+      temperature: 0
+    });
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("AI timeout")), AD_TIMEOUT_MS);
+    });
+    const res = await Promise.race([aiPromise, timeout]);
+
+    // Workers AI 文本模型返回 { response: "..." }；兼容直接返回字符串的模型
+    const out = String(res?.response ?? res ?? "").trim();
+    const isAd = parseAdVerdict(out);
+    if (isAd) {
+      console.log(`[ad-filter] blocked uid=${userId} sample=${JSON.stringify(sample.slice(0, 40))}`);
+    }
+    return isAd;
+  } catch (e) {
+    console.warn("[ad-filter] AI unavailable, fail-open:", String(e));
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 广告拦截提示节流：同一用户短时间内只提示一次，避免连发广告刷屏。
+ * 顺带清理过期条目，防止内存泄漏。
+ */
+function shouldNotifyAd(userId) {
+  const now = nowSec();
+  const last = AD_NOTIFY_CACHE.get(userId) || 0;
+  if (AD_NOTIFY_CACHE.size > 500) {
+    for (const [k, t] of AD_NOTIFY_CACHE) {
+      if (now - t > AD_NOTIFY_THROTTLE) AD_NOTIFY_CACHE.delete(k);
+    }
+  }
+  if (now - last < AD_NOTIFY_THROTTLE) return false;
+  AD_NOTIFY_CACHE.set(userId, now);
+  return true;
+}
+
 // ============================================================
 // 5. 用户状态读写（KV）
 // ============================================================
@@ -506,6 +638,59 @@ export default {
         return new Response("Unauthorized", { status: 401 });
       }
       return handleRegisterWebhook(request, env);
+    }
+
+    // ---------- 临时自检端点：AI 广告过滤（排查完请删除） ----------
+    // 访问 /diag-ai?key=REGISTER_SECRET 会真实调用模型，返回原始输出与判定结果，
+    // 可直接看出是「没绑定 AI」「模型报错」还是「模型输出格式不听话」。
+    if (url.pathname === "/diag-ai") {
+      const key = url.searchParams.get("key");
+      if (!env.REGISTER_SECRET || key !== env.REGISTER_SECRET) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+
+      const samples = [
+        { label: "广告样本", text: "加微信 abc123 领优惠券，限时5折，先到先得" },
+        { label: "正常样本", text: "你们这个产品多少钱？" }
+      ];
+      const custom = url.searchParams.get("text");
+      if (custom) samples.push({ label: "自定义", text: custom });
+
+      const out = {
+        hasAI: !!env.AI,
+        hasRun: typeof env.AI?.run === "function",
+        model: AD_MODEL,
+        samples: []
+      };
+
+      if (!out.hasRun) {
+        out.hint =
+          "未绑定 Workers AI（变量名必须为 AI）。此时 isAdMessage 直接返回 false，所有消息都会被放行。";
+        return json(out);
+      }
+
+      for (const s of samples) {
+        const item = { label: s.label, text: s.text };
+        try {
+          const t0 = Date.now();
+          const res = await env.AI.run(AD_MODEL, {
+            messages: [
+              { role: "system", content: AD_SYSTEM_PROMPT },
+              { role: "user", content: s.text }
+            ],
+            max_tokens: 8,
+            temperature: 0
+          });
+          item.ms = Date.now() - t0;
+          const txt = String(res?.response ?? res ?? "");
+          item.output = txt;
+          item.verdict = parseAdVerdict(txt) ? "AD（会被拦截）" : "OK（会被放行）";
+        } catch (e) {
+          item.error = String(e?.message || e);
+        }
+        out.samples.push(item);
+      }
+      return json(out);
     }
 
     // 其余请求只处理 Telegram Webhook 的 POST
@@ -615,6 +800,22 @@ async function handlePrivate(msg, env, ctx, origin) {
     }
     // 未验证 → 发送 Mini App 验证按钮（/start 主动触发不受节流限制）
     return sendCfChallenge(userId, env, origin, msg.text === "/start");
+  }
+
+  // ---------- 可选：AI 广告过滤 ----------
+  // 放在「确保话题存在」之前：命中广告直接拦截，不创建话题、不占用转发资源。
+  // 只判定「有文本且非媒体组」的消息（纯图片/贴纸/语音/相册不送检，
+  // 既省推理额度，也避免相册被拆散后部分拦截）。
+  // 未绑定 Workers AI 或判定异常时 isAdMessage 一律放行，主流程零影响。
+  const adText = msg.text || msg.caption;
+  if (!msg.media_group_id && adText && (await isAdMessage(adText, env, userId))) {
+    // 节流：连发广告时 10 秒内只提示一次，避免刷屏
+    if (!shouldNotifyAd(userId)) return;
+    return tgCall(env, "sendMessage", {
+      chat_id: userId,
+      text: MSG.adBlocked,
+      parse_mode: "HTML"
+    });
   }
 
   // ---------- 已验证：确保话题存在 ----------
@@ -1498,7 +1699,9 @@ async function triggerNotification(from, userThreadId, env, preview, lastId) {
             ? [{ text: "👤 资料", url: `https://t.me/${from.username}` }]
             : [])
         ],
-        [{ text: "🗑️ 忽略卡片", callback_data: `del:${userId}` }]
+        // 按钮自带当前卡片 id：卡片被编辑复用后，按钮就记录了它的真实位置，
+        // 即使 KV 里的 card_id 丢失（如旧版本清理过），也能精准删到这张卡片
+        [{ text: "🗑️ 忽略卡片", callback_data: `del:${userId}:${cardId || ""}` }]
       ]
     };
 
@@ -1988,30 +2191,60 @@ async function handleCallback(query, env) {
     return;
   }
 
-  // data 格式："del:{目标用户ID}"
-  const targetUid = data.substring(4);
+  // data 格式："del:{目标用户ID}"（旧卡片）或 "del:{目标用户ID}:{卡片消息ID}"（新卡片）
+  const parts = data.split(":");
+  const targetUid = parts[1] || "";
+  const btnCardId = parts[2] || "";
   const isAdmin = !env.ADMIN_ID || String(userId) === String(env.ADMIN_ID);
   if (!isAdmin) {
     await ack("无权限", true);
     return;
   }
 
-  // 用 callback 自带消息的真实 chat_id（话题被删/迁移时比 env 里的值更可靠）
-  const chatId = query.message?.chat?.id ?? env.SUPERGROUP_ID;
-  const msgId = query.message?.message_id;
-
-  // clean：卡片是否已从群里移除（或本就不存在），只有它为真才清理 KV
+  // ---------- 定位并删除卡片 ----------
+  // 卡片由 triggerNotification 发到 (SUPERGROUP_ID, state.card_id)，这是它真正的家。
+  // 但「频道 + 关联讨论组」结构下，卡片在讨论组里还有一条带着同样按钮的影子消息；
+  // 管理员若点的是影子，query.message 就指向影子 —— 删掉它只会让讨论组那条变成
+  // 「已删除消息」，频道里的卡片依然存在。所以这里按「真实位置优先、回调位置兜底」
+  // 依次尝试，任一命中即算清理完成。
   let clean = false;
+  let lastErr = null;
+
   await withLocalLock(userLockKey(targetUid), async () => {
-    if (msgId) {
-      const del = await tgCall(env, "deleteMessage", {
-        chat_id: chatId,
-        message_id: Number(msgId)
-      });
-      clean = !!del?.ok;
-      if (!clean) {
+    const state = await getState(env, targetUid);
+    const cbChat = query.message?.chat?.id;
+    const cbMsg = query.message?.message_id;
+
+    // 候选目标（按可靠性排序，去重）
+    const targets = [];
+    const push = (chatId, msgId) => {
+      if (msgId == null || chatId == null) return;
+      const dup = targets.some(
+        t => String(t.message_id) === String(msgId) && String(t.chat_id) === String(chatId)
+      );
+      if (!dup) targets.push({ chat_id: chatId, message_id: Number(msgId) });
+    };
+    if (btnCardId) push(env.SUPERGROUP_ID, btnCardId);         // ① 按钮自带的卡片 id（最可靠）
+    if (state.card_id) push(env.SUPERGROUP_ID, state.card_id);  // ② KV 记录的 card_id
+    // ③ 仅当回调消息就在本群组时，cbMsg 才是卡片本身。
+    //    若在别的 chat（讨论组影子），本群组里同 id 可能是无关消息，绝不能删。
+    if (cbMsg && String(cbChat) === String(env.SUPERGROUP_ID)) {
+      push(env.SUPERGROUP_ID, cbMsg);
+    }
+    // ④ 回调明确带 chat 时，按该位置再试（覆盖卡片确实在别的 chat 的部署）
+    if (cbMsg && cbChat != null) push(cbChat, cbMsg);
+
+    if (!targets.length) {
+      clean = true;
+    } else {
+      for (const t of targets) {
+        const del = await tgCall(env, "deleteMessage", t);
+        if (del?.ok) {
+          clean = true;
+          break;
+        }
         const d = String(del?.description || "").toLowerCase();
-        // 消息/话题已被删除或消息失效 → 等同于删除成功，无需再留 card_id
+        // 消息/话题已不存在 → 等同于已删除
         if (
           d.includes("message not found") ||
           d.includes("message to delete not found") ||
@@ -2019,18 +2252,15 @@ async function handleCallback(query, env) {
           d.includes("can't be deleted")
         ) {
           clean = true;
-        } else {
-          console.warn("[handleCallback] deleteMessage failed", del);
+          break;
         }
+        lastErr = del;
+        console.warn("[handleCallback] deleteMessage failed", t, del);
       }
-    } else {
-      clean = true;
     }
 
-    // 关键修复：删除失败时保留 card_id，避免"卡片还在群里但 KV 已清空"
-    // 导致下次消息又新建一张、旧卡片永远残留。保留后下次通知会编辑复用这张卡片。
+    // 只有确认卡片已不在群里才清 KV；否则保留 card_id，下次通知会编辑复用它
     if (clean) {
-      const state = await getState(env, targetUid);
       delete state.card_id;
       delete state.lastNotify;
       await saveState(env, targetUid, state);
@@ -2040,7 +2270,9 @@ async function handleCallback(query, env) {
   if (clean) {
     await ack("已忽略");
   } else {
-    await ack("⚠️ 删除失败：请确认机器人有「删除消息」权限，或手动删除该卡片", true);
+    // 把 Telegram 的原始报错回显出来，便于一眼判断是权限不足还是其它原因
+    const reason = String(lastErr?.description || "未知原因").slice(0, 120);
+    await ack(`⚠️ 删除失败：${reason}`, true);
   }
 }
 
